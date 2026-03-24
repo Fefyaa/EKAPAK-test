@@ -1,0 +1,465 @@
+openapi: 3.0.3
+
+info:
+  title: Order Management API
+  description: |
+    REST API-сервис для управления заказами интернет-магазина автозапчастей.
+
+    ### Статусы заказа и допустимые переходы
+    ```
+    new → confirmed → processing → shipped → completed
+    new → cancelled
+    confirmed → cancelled
+    ```
+
+    ### Rate limiting
+    Создание заказа (`POST /orders`) ограничено до **10 запросов в минуту** с одного IP.
+  version: 1.0.0
+  contact:
+    name: API Support
+
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Локальная разработка (Docker)
+
+tags:
+  - name: Products
+    description: Каталог товаров
+  - name: Orders
+    description: Управление заказами
+
+paths:
+
+  /products:
+    get:
+      tags: [Products]
+      summary: Список товаров
+      description: Возвращает список товаров с фильтрацией по категории, поиском по названию/SKU и пагинацией. Результат кэшируется в Redis (TTL 5 минут).
+      parameters:
+        - name: category
+          in: query
+          description: Фильтр по категории
+          required: false
+          schema:
+            type: string
+            example: engine
+        - name: search
+          in: query
+          description: Поиск по названию или артикулу (SKU)
+          required: false
+          schema:
+            type: string
+            example: oil filter
+        - name: page
+          in: query
+          description: Номер страницы
+          required: false
+          schema:
+            type: integer
+            default: 1
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedMeta'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Product'
+              example:
+                data:
+                  - id: 1
+                    name: Oil Filter OEM
+                    sku: ENG-0001-OF
+                    price: 12.99
+                    stock_quantity: 150
+                    category: engine
+                links:
+                  first: http://localhost:8080/api/v1/products?page=1
+                  last: http://localhost:8080/api/v1/products?page=3
+                  prev: null
+                  next: http://localhost:8080/api/v1/products?page=2
+                meta:
+                  current_page: 1
+                  from: 1
+                  last_page: 3
+                  per_page: 15
+                  to: 15
+                  total: 40
+
+  /orders:
+    get:
+      tags: [Orders]
+      summary: Список заказов
+      description: Возвращает список заказов с фильтрацией. Клиент и позиции подгружаются без N+1 (eager loading).
+      parameters:
+        - name: status
+          in: query
+          description: Фильтр по статусу
+          required: false
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - name: customer_id
+          in: query
+          description: Фильтр по ID клиента
+          required: false
+          schema:
+            type: integer
+            example: 1
+        - name: date_from
+          in: query
+          description: Заказы созданные с даты (включительно)
+          required: false
+          schema:
+            type: string
+            format: date
+            example: '2025-01-01'
+        - name: date_to
+          in: query
+          description: Заказы созданные по дату (включительно)
+          required: false
+          schema:
+            type: string
+            format: date
+            example: '2025-12-31'
+        - name: page
+          in: query
+          description: Номер страницы
+          required: false
+          schema:
+            type: integer
+            default: 1
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedMeta'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Order'
+
+    post:
+      tags: [Orders]
+      summary: Создать заказ
+      description: |
+        Создаёт заказ, проверяет остатки по каждой позиции и атомарно списывает их через транзакцию БД.
+
+        **Rate limit:** 10 запросов в минуту с одного IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+            example:
+              customer_id: 1
+              items:
+                - product_id: 1
+                  quantity: 2
+                - product_id: 3
+                  quantity: 1
+      responses:
+        '201':
+          description: Заказ создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '422':
+          description: Ошибка валидации или недостаточно товара на складе
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorValidation'
+              examples:
+                validation:
+                  summary: Ошибка валидации
+                  value:
+                    message: The given data was invalid.
+                    errors:
+                      customer_id: ['Customer not found.']
+                      items.0.quantity: ['Quantity must be at least 1.']
+                insufficient_stock:
+                  summary: Недостаточно товара
+                  value:
+                    message: "Insufficient stock for product 'Oil Filter OEM': requested 10, available 3."
+        '429':
+          description: Превышен лимит запросов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                message: Too Many Requests.
+
+  /orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Детали заказа
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /orders/{id}/status:
+    patch:
+      tags: [Orders]
+      summary: Сменить статус заказа
+      description: |
+        Меняет статус заказа с валидацией допустимых переходов.
+
+        При переходе в `confirmed` в очередь (Redis) отправляется задание `ExportOrderJob`,
+        которое делает POST-запрос на внешний вебхук (3 попытки при неудаче).
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  $ref: '#/components/schemas/OrderStatus'
+            example:
+              status: confirmed
+      responses:
+        '200':
+          description: Статус обновлён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '422':
+          description: Недопустимый переход или неизвестный статус
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid_transition:
+                  summary: Недопустимый переход
+                  value:
+                    message: "Cannot transition order from 'shipped' to 'confirmed'."
+                invalid_status:
+                  summary: Неизвестный статус
+                  value:
+                    message: The given data was invalid.
+                    errors:
+                      status: ['The selected status is invalid.']
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+
+  parameters:
+    OrderId:
+      name: id
+      in: path
+      description: ID заказа
+      required: true
+      schema:
+        type: integer
+        example: 1
+
+  responses:
+    NotFound:
+      description: Ресурс не найден
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            message: Resource not found.
+
+  schemas:
+
+    OrderStatus:
+      type: string
+      enum: [new, confirmed, processing, shipped, completed, cancelled]
+      description: |
+        Статус заказа:
+        - `new` — новый
+        - `confirmed` — подтверждён
+        - `processing` — в обработке
+        - `shipped` — отправлен
+        - `completed` — завершён
+        - `cancelled` — отменён
+
+    Product:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: Oil Filter OEM
+        sku:
+          type: string
+          example: ENG-0001-OF
+        price:
+          type: number
+          format: float
+          example: 12.99
+        stock_quantity:
+          type: integer
+          example: 150
+        category:
+          type: string
+          example: engine
+
+    Customer:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: Ivan Petrov
+        email:
+          type: string
+          format: email
+          example: ivan.petrov@example.com
+        phone:
+          type: string
+          nullable: true
+          example: '+7-900-111-22-33'
+
+    OrderItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        product:
+          $ref: '#/components/schemas/Product'
+        quantity:
+          type: integer
+          example: 2
+        unit_price:
+          type: number
+          format: float
+          example: 12.99
+        total_price:
+          type: number
+          format: float
+          example: 25.98
+
+    Order:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        total_amount:
+          type: number
+          format: float
+          example: 138.97
+        confirmed_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2025-01-15T10:30:00+00:00'
+        shipped_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+        created_at:
+          type: string
+          format: date-time
+          example: '2025-01-15T09:00:00+00:00'
+        customer:
+          $ref: '#/components/schemas/Customer'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderItem'
+
+    CreateOrderRequest:
+      type: object
+      required: [customer_id, items]
+      properties:
+        customer_id:
+          type: integer
+          description: ID существующего клиента
+          example: 1
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [product_id, quantity]
+            properties:
+              product_id:
+                type: integer
+                description: ID существующего товара
+                example: 1
+              quantity:
+                type: integer
+                minimum: 1
+                maximum: 1000
+                example: 2
+
+    PaginatedMeta:
+      type: object
+      properties:
+        links:
+          type: object
+          properties:
+            first: { type: string, nullable: true }
+            last:  { type: string, nullable: true }
+            prev:  { type: string, nullable: true }
+            next:  { type: string, nullable: true }
+        meta:
+          type: object
+          properties:
+            current_page: { type: integer }
+            from:         { type: integer, nullable: true }
+            last_page:    { type: integer }
+            per_page:     { type: integer }
+            to:           { type: integer, nullable: true }
+            total:        { type: integer }
+
+    Error:
+      type: object
+      properties:
+        message:
+          type: string
+          example: Resource not found.
+
+    ErrorValidation:
+      type: object
+      properties:
+        message:
+          type: string
+          example: The given data was invalid.
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string

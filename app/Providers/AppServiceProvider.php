@@ -3,8 +3,6 @@
 namespace App\Providers;
 
 use App\Events\OrderStatusChanged;
-use App\Exceptions\InsufficientStockException;
-use App\Exceptions\InvalidStatusTransitionException;
 use App\Listeners\DispatchOrderExportOnConfirmed;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
@@ -26,7 +24,6 @@ class AppServiceProvider extends ServiceProvider
 
         $this->registerRateLimiters();
         $this->registerEventListeners();
-        $this->registerExceptionHandlers();
     }
 
     private function registerRateLimiters(): void
@@ -41,20 +38,4 @@ class AppServiceProvider extends ServiceProvider
         Event::listen(OrderStatusChanged::class, DispatchOrderExportOnConfirmed::class);
     }
 
-    private function registerExceptionHandlers(): void
-    {
-        $this->app->make(\Illuminate\Contracts\Debug\ExceptionHandler::class)
-            ->renderable(function (InsufficientStockException $e, Request $request) {
-                if ($request->expectsJson() || $request->is('api/*')) {
-                    return response()->json(['message' => $e->getMessage()], 422);
-                }
-            });
-
-        $this->app->make(\Illuminate\Contracts\Debug\ExceptionHandler::class)
-            ->renderable(function (InvalidStatusTransitionException $e, Request $request) {
-                if ($request->expectsJson() || $request->is('api/*')) {
-                    return response()->json(['message' => $e->getMessage()], 422);
-                }
-            });
-    }
 }
